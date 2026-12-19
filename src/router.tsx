@@ -38,6 +38,10 @@ function AuthGate() {
 function LoginGate() {
     const hasHydrated = useStore((state) => state.hasHydrated)
 
+    if (window.__RCLONE_INGRESS_URL__) {
+        return <Navigate replace={true} to="/" />
+    }
+
     if (!hasHydrated) {
         return (
             <div className="flex min-h-dvh items-center justify-center bg-background">

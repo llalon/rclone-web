@@ -35,7 +35,7 @@ function throwRcloneError(message: string, status?: number, redirectOnAuthFailur
 }
 
 function redirectToLogin() {
-    if (isRedirectingToLogin) {
+    if (window.__RCLONE_INGRESS_URL__ || isRedirectingToLogin) {
         return
     }
 
@@ -61,9 +61,11 @@ function redirectToLogin() {
 function resolveAuth({ url, user, pass }: { url: string; user: string; pass: string }) {
     // Under Home Assistant Ingress all RC endpoints are called below
     // "<ingress path>/rc/", which nginx proxies to the daemon.
-    const normalizedUrl = window.__RCLONE_INGRESS_URL__
-        ? resolveUrlWithIngress('/rc')
-        : url.trim().replace(/\/+$/, '')
+    if (window.__RCLONE_INGRESS_URL__) {
+        return { url: resolveUrlWithIngress('/rc'), user: '', pass: '' }
+    }
+
+    const normalizedUrl = url.trim().replace(/\/+$/, '')
     const normalizedUser = user.trim()
 
     if (!normalizedUrl) {

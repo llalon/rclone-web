@@ -690,7 +690,8 @@ export function RemotesDetailsPage() {
             files: File[]
         }) => {
             const { url, user, pass } = useStore.getState()
-            const baseUrl = url.trim().replace(/\/+$/, '')
+            const ingress = Boolean(window.__RCLONE_INGRESS_URL__)
+            const baseUrl = ingress ? resolveUrlWithIngress('/rc') : url.trim().replace(/\/+$/, '')
             const params = new URLSearchParams({
                 fs,
                 remote: currentPath,
@@ -703,7 +704,7 @@ export function RemotesDetailsPage() {
                 const response = await fetch(`${baseUrl}/operations/uploadfile?${params}`, {
                     method: 'POST',
                     headers:
-                        user && pass
+                        !ingress && user && pass
                             ? { Authorization: `Basic ${btoa(`${user}:${pass}`)}` }
                             : undefined,
                     body: formData,
