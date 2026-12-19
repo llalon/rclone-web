@@ -1,6 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
     ArchiveIcon,
+    ArrowDownIcon,
+    ArrowUpDownIcon,
+    ArrowUpIcon,
     CloudIcon,
     DownloadIcon,
     FileIcon,
@@ -216,6 +219,276 @@ type ListItem = {
     IsDir: boolean
 }
 
+type SortColumn = 'name' | 'size' | 'modTime'
+type SortDirection = 'asc' | 'desc'
+type SortState = { column: SortColumn; direction: SortDirection }
+
+const DEFAULT_SORT: SortState = { column: 'name', direction: 'asc' }
+
+function getModTimeValue(modTime: string): number {
+    const time = new Date(modTime).getTime()
+    return Number.isNaN(time) ? 0 : time
+}
+
+/** Folders always come first; ties on size or date fall back to name. */
+function sortListItems(items: ListItem[], sort: SortState): ListItem[] {
+    const multiplier = sort.direction === 'asc' ? 1 : -1
+    return [...items].sort((a, b) => {
+        if (a.IsDir !== b.IsDir) return a.IsDir ? -1 : 1
+        let difference = 0
+        if (sort.column === 'size' && !a.IsDir) {
+            difference = a.Size - b.Size
+        } else if (sort.column === 'modTime') {
+            difference = getModTimeValue(a.ModTime) - getModTimeValue(b.ModTime)
+        }
+        if (difference !== 0) return difference * multiplier
+        const nameDifference = a.Name.localeCompare(b.Name)
+        return sort.column === 'name' ? nameDifference * multiplier : nameDifference
+    })
+}
+
+function SortableTableHead({
+    column,
+    label,
+    sort,
+    onSort,
+    className,
+}: {
+    column: SortColumn
+    label: string
+    sort: SortState
+    onSort: (column: SortColumn) => void
+    className?: string
+}) {
+    const isActive = sort.column === column
+    const SortIcon = !isActive
+        ? ArrowUpDownIcon
+        : sort.direction === 'asc'
+          ? ArrowUpIcon
+          : ArrowDownIcon
+    return (
+        <TableHead
+            className={className}
+            aria-sort={isActive ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}
+        >
+            <button
+                type="button"
+                onClick={() => onSort(column)}
+                className="inline-flex items-center gap-1 uppercase hover:text-foreground"
+            >
+                {label}
+                <SortIcon className={cn('size-3.5', !isActive && 'opacity-40')} />
+            </button>
+        </TableHead>
+    )
+}
+
+type TransferMode = 'copy' | 'move'
+type TransferSource = { fs: string; path: string; name: string; isDir: boolean }
+type TransferResult = { source: TransferSource; error?: string }
+
+function getTransferKey(source: TransferSource): string {
+    return JSON.stringify([source.fs, source.path])
+}
+
+function getSourceDir(source: TransferSource): string {
+    return source.path.split('/').slice(0, -1).join('/')
+}
+
+/** Keeps the order in which the items were added. */
+function groupBySourceFolder(sources: TransferSource[]) {
+    const groups = new Map<
+        string,
+        { key: string; fs: string; dir: string; sources: TransferSource[] }
+    >()
+    for (const source of sources) {
+        const dir = getSourceDir(source)
+        const key = JSON.stringify([source.fs, dir])
+        const group = groups.get(key) ?? { key, fs: source.fs, dir, sources: [] }
+        group.sources.push(source)
+        groups.set(key, group)
+    }
+    return [...groups.values()]
+}
+
+function getFolderHref(fs: string, dir: string): string {
+    return fs.startsWith('/')
+        ? buildLocalPathHref(fs.replace(/\/$/, ''), dir)
+        : buildRemotePathHref(fs.replace(/:$/, ''), dir)
+}
+
+async function transferItem(
+    source: TransferSource,
+    dstFs: string,
+    dstCurrentPath: string,
+    mode: TransferMode
+) {
+    const dstPath = [dstCurrentPath, source.name].filter(Boolean).join('/')
+
+    if (source.isDir) {
+        await rclone('/operations/mkdir', {
+            body: { fs: dstFs, remote: dstPath },
+        })
+
+        const syncBody = {
+            srcFs: `${source.fs}${source.path}`,
+            dstFs: `${dstFs}${dstPath}`,
+            createEmptySrcDirs: true,
+        }
+        const result =
+            mode === 'copy'
+                ? await rcloneAsync('/sync/copy', { body: syncBody })
+                : await rcloneAsync('/sync/move', { body: syncBody })
+
+        const jobid = result.jobid
+        if (!jobid) throw new Error('No job ID returned')
+
+        await new Promise((resolve) => setTimeout(resolve, 1000))
+        const status = await rclone('/job/status', {
+            body: { jobid },
+        }).catch(() => null)
+
+        if (!status) throw new Error('Could not verify job status')
+        if (status.error) throw new Error(status.error)
+
+        return jobid
+    }
+
+    // Transfer stats only give the path in srcFs. With both Fs at the
+    // parent folders, that path is also correct in dstFs.
+    const fileBody = {
+        srcFs: `${source.fs}${getSourceDir(source)}`,
+        srcRemote: source.name,
+        dstFs: `${dstFs}${dstCurrentPath}`,
+        dstRemote: source.name,
+    }
+    const result =
+        mode === 'copy'
+            ? await rcloneAsync('/operations/copyfile', { body: fileBody })
+            : await rcloneAsync('/operations/movefile', { body: fileBody })
+
+    const jobid = result.jobid
+    if (!jobid) throw new Error('No job ID returned')
+
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    const status = await rclone('/job/status', {
+        body: { jobid },
+    }).catch(() => null)
+
+    if (!status) throw new Error('Could not verify job status')
+    if (status.error) throw new Error(status.error)
+
+    return jobid
+}
+
+function TransferCard({
+    sources,
+    isPending,
+    onRemove,
+    onCancel,
+    onExecute,
+}: {
+    sources: TransferSource[]
+    isPending: boolean
+    onRemove: (source: TransferSource) => void
+    onCancel: () => void
+    onExecute: (mode: TransferMode) => void
+}) {
+    const t = useT()
+    const groups = useMemo(() => groupBySourceFolder(sources), [sources])
+
+    return (
+        <Card size="sm" className="gap-0">
+            <CardHeader className="pb-2">
+                <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="text-sm">
+                        {t('remotesDetails.transfer')}
+                        <span className="ml-1.5 font-normal text-muted-foreground tabular-nums">
+                            {sources.length}
+                        </span>
+                    </CardTitle>
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={t('remotesDetails.cancelTransfer')}
+                        onClick={onCancel}
+                    >
+                        <XIcon className="size-3.5" />
+                    </Button>
+                </div>
+            </CardHeader>
+            <CardContent className="space-y-3">
+                <div className="max-h-48 space-y-2 overflow-y-auto">
+                    {groups.map((group) => (
+                        <div key={group.key} className="space-y-1">
+                            <p className="text-xs text-muted-foreground">
+                                {t('remotesDetails.transferFrom', {
+                                    remote: group.fs.replace(/[/:]+$/, ''),
+                                    path: group.dir || '/',
+                                })}
+                            </p>
+                            <ul>
+                                {group.sources.map((source) => (
+                                    <li
+                                        key={getTransferKey(source)}
+                                        className="flex items-center gap-2 text-xs"
+                                    >
+                                        {source.isDir ? (
+                                            <FolderIcon className="size-3.5 shrink-0 text-indigo-400" />
+                                        ) : (
+                                            <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                        )}
+                                        <span className="min-w-0 flex-1 truncate font-medium">
+                                            {source.name}
+                                        </span>
+                                        <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon-xs"
+                                            aria-label={t('remotesDetails.removeNameFromList', {
+                                                name: source.name,
+                                            })}
+                                            disabled={isPending}
+                                            onClick={() => onRemove(source)}
+                                        >
+                                            <XIcon />
+                                        </Button>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    ))}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                    {t('remotesDetails.navigateToDestination')}
+                </p>
+                <div className="flex gap-2">
+                    <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        className="flex-1"
+                        disabled={isPending}
+                        onClick={() => onExecute('move')}
+                    >
+                        {t('remotesDetails.moveHere')}
+                    </Button>
+                    <Button
+                        type="button"
+                        size="xs"
+                        className="flex-1"
+                        disabled={isPending}
+                        onClick={() => onExecute('copy')}
+                    >
+                        {t('remotesDetails.copyHere')}
+                    </Button>
+                </div>
+            </CardContent>
+        </Card>
+    )
+}
+
 export function RemotesDetailsPage() {
     const t = useT()
     const location = useLocation()
@@ -224,14 +497,12 @@ export function RemotesDetailsPage() {
     const { remoteName = '' } = useParams()
     const [searchParams, setSearchParams] = useSearchParams()
     const [searchTerm, setSearchTerm] = useState('')
+    const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
     const [sidebarSearch, setSidebarSearch] = useState('')
     const [sidebarCompact, setSidebarCompact] = useState(false)
-    const [transferSource, setTransferSource] = useState<{
-        fs: string
-        path: string
-        name: string
-        isDir: boolean
-    } | null>(null)
+    const [transferSources, setTransferSources] = useState<TransferSource[]>([])
+    // The folder where Transfer was pressed. Items added later do not change it.
+    const [transferOrigin, setTransferOrigin] = useState<{ fs: string; dir: string } | null>(null)
     const fileInputRef = useRef<HTMLInputElement>(null)
 
     const isLocalMode = location.pathname === '/local'
@@ -270,42 +541,37 @@ export function RemotesDetailsPage() {
                 signal,
             })
             const rawList = response.list ?? []
-            return rawList
-                .map((item, index): ListItem => {
-                    const name = String(item.Name ?? '')
-                    const path = String(item.Path ?? name)
-                    const size = Number(item.Size ?? 0)
-                    const modTime = String(item.ModTime ?? '')
-                    const isDir = Boolean(item.IsDir || item.IsBucket)
-                    const id = String(item.ID ?? '')
-                    const origId = String(item.OrigID ?? '')
-                    const encryptedPath = String(item.EncryptedPath ?? '')
+            return rawList.map((item, index): ListItem => {
+                const name = String(item.Name ?? '')
+                const path = String(item.Path ?? name)
+                const size = Number(item.Size ?? 0)
+                const modTime = String(item.ModTime ?? '')
+                const isDir = Boolean(item.IsDir || item.IsBucket)
+                const id = String(item.ID ?? '')
+                const origId = String(item.OrigID ?? '')
+                const encryptedPath = String(item.EncryptedPath ?? '')
 
-                    return {
-                        rowKey: JSON.stringify([
-                            qFs,
-                            qPath,
-                            id,
-                            origId,
-                            encryptedPath,
-                            path,
-                            name,
-                            modTime,
-                            size,
-                            isDir ? 'dir' : 'file',
-                            index,
-                        ]),
-                        Name: name,
-                        Path: path,
-                        Size: size,
-                        ModTime: modTime,
-                        IsDir: isDir,
-                    }
-                })
-                .sort((a, b) => {
-                    if (a.IsDir !== b.IsDir) return a.IsDir ? -1 : 1
-                    return a.Name.localeCompare(b.Name)
-                })
+                return {
+                    rowKey: JSON.stringify([
+                        qFs,
+                        qPath,
+                        id,
+                        origId,
+                        encryptedPath,
+                        path,
+                        name,
+                        modTime,
+                        size,
+                        isDir ? 'dir' : 'file',
+                        index,
+                    ]),
+                    Name: name,
+                    Path: path,
+                    Size: size,
+                    ModTime: modTime,
+                    IsDir: isDir,
+                }
+            })
         },
         enabled: canBrowse,
     })
@@ -527,75 +793,29 @@ export function RemotesDetailsPage() {
     })
 
     const transferMutation = useMutation({
-        mutationFn: async ({
-            source,
+        mutationFn: ({
+            sources,
             dstFs,
             dstCurrentPath,
             mode,
         }: {
-            source: { fs: string; path: string; name: string; isDir: boolean }
+            sources: TransferSource[]
             dstFs: string
             dstCurrentPath: string
-            mode: 'copy' | 'move'
-        }) => {
-            const dstPath = [dstCurrentPath, source.name].filter(Boolean).join('/')
-
-            if (source.isDir) {
-                await rclone('/operations/mkdir', {
-                    body: { fs: dstFs, remote: dstPath },
-                })
-
-                const syncBody = {
-                    srcFs: `${source.fs}${source.path}`,
-                    dstFs: `${dstFs}${dstPath}`,
-                    createEmptySrcDirs: true,
-                }
-                const result =
-                    mode === 'copy'
-                        ? await rcloneAsync('/sync/copy', { body: syncBody })
-                        : await rcloneAsync('/sync/move', { body: syncBody })
-
-                const jobid = result.jobid
-                if (!jobid) throw new Error('No job ID returned')
-
-                await new Promise((resolve) => setTimeout(resolve, 1000))
-                const status = await rclone('/job/status', {
-                    body: { jobid },
-                }).catch(() => null)
-
-                if (!status) throw new Error('Could not verify job status')
-                if (status.error) throw new Error(status.error)
-
-                return jobid
-            }
-
-            // Transfer stats only give the path in srcFs. With both Fs at the
-            // parent folders, that path is also correct in dstFs.
-            const sourceDir = source.path.split('/').slice(0, -1).join('/')
-            const fileBody = {
-                srcFs: `${source.fs}${sourceDir}`,
-                srcRemote: source.name,
-                dstFs: `${dstFs}${dstCurrentPath}`,
-                dstRemote: source.name,
-            }
-            const result =
-                mode === 'copy'
-                    ? await rcloneAsync('/operations/copyfile', { body: fileBody })
-                    : await rcloneAsync('/operations/movefile', { body: fileBody })
-
-            const jobid = result.jobid
-            if (!jobid) throw new Error('No job ID returned')
-
-            await new Promise((resolve) => setTimeout(resolve, 1000))
-            const status = await rclone('/job/status', {
-                body: { jobid },
-            }).catch(() => null)
-
-            if (!status) throw new Error('Could not verify job status')
-            if (status.error) throw new Error(status.error)
-
-            return jobid
-        },
+            mode: TransferMode
+        }) =>
+            Promise.all(
+                sources.map((source) =>
+                    transferItem(source, dstFs, dstCurrentPath, mode).then(
+                        (): TransferResult => ({ source }),
+                        (error: unknown): TransferResult => ({
+                            source,
+                            error:
+                                error instanceof Error ? error.message : t('common.unknownError'),
+                        })
+                    )
+                )
+            ),
     })
 
     // --- Memos ---
@@ -617,11 +837,21 @@ export function RemotesDetailsPage() {
         return sortedRemotes.filter((name) => name.toLowerCase().includes(q))
     }, [sortedRemotes, sidebarSearch])
     const items = useMemo(() => listQuery.data ?? [], [listQuery.data])
+    const sortedItems = useMemo(() => sortListItems(items, sort), [items, sort])
     const filteredItems = useMemo(() => {
         const q = searchTerm.trim().toLowerCase()
-        if (!q) return items
-        return items.filter((item) => item.Name.toLowerCase().includes(q))
-    }, [items, searchTerm])
+        if (!q) return sortedItems
+        return sortedItems.filter((item) => item.Name.toLowerCase().includes(q))
+    }, [sortedItems, searchTerm])
+
+    const handleSort = useCallback((column: SortColumn) => {
+        setSort((previous) =>
+            previous.column === column
+                ? { column, direction: previous.direction === 'asc' ? 'desc' : 'asc' }
+                : // Size and date are most useful largest/newest first.
+                  { column, direction: column === 'name' ? 'asc' : 'desc' }
+        )
+    }, [])
 
     const breadcrumbItems = useMemo(() => {
         const segments = getPathSegments(currentPath)
@@ -734,85 +964,131 @@ export function RemotesDetailsPage() {
         [currentPath, currentFs, downloadMutation.mutate]
     )
 
-    const handleTransfer = useCallback(
-        (item: ListItem) => {
-            const itemPath = [currentPath, item.Name].filter(Boolean).join('/')
-            setTransferSource({
-                fs: currentFs,
-                path: itemPath,
-                name: item.Name,
-                isDir: item.IsDir,
-            })
-        },
-        [currentPath, currentFs]
+    const getItemSource = useCallback(
+        (item: ListItem): TransferSource => ({
+            fs: currentFs,
+            path: [currentPath, item.Name].filter(Boolean).join('/'),
+            name: item.Name,
+            isDir: item.IsDir,
+        }),
+        [currentFs, currentPath]
     )
 
+    const handleTransfer = useCallback(
+        (item: ListItem) => {
+            setTransferSources([getItemSource(item)])
+            setTransferOrigin({ fs: currentFs, dir: currentPath })
+        },
+        [getItemSource, currentFs, currentPath]
+    )
+
+    const backToSourceHref = useMemo(() => {
+        if (!transferOrigin) return null
+        if (transferOrigin.fs === currentFs && transferOrigin.dir === currentPath) return null
+        return getFolderHref(transferOrigin.fs, transferOrigin.dir)
+    }, [transferOrigin, currentFs, currentPath])
+
+    const handleAddToTransfer = useCallback(
+        (item: ListItem) => {
+            const source = getItemSource(item)
+            const key = getTransferKey(source)
+            setTransferSources((previous) =>
+                previous.some((other) => getTransferKey(other) === key)
+                    ? previous
+                    : [...previous, source]
+            )
+        },
+        [getItemSource]
+    )
+
+    const handleRemoveFromTransfer = useCallback((source: TransferSource) => {
+        const key = getTransferKey(source)
+        setTransferSources((previous) => previous.filter((other) => getTransferKey(other) !== key))
+    }, [])
+
+    const handleTransferCancel = useCallback(() => {
+        setTransferSources([])
+        if (!backToSourceHref) return
+        toast(t('remotesDetails.transferCancelled'), {
+            position: 'bottom-left',
+            action: {
+                label: t('remotesDetails.backToSource'),
+                onClick: () => navigate(backToSourceHref),
+            },
+        })
+    }, [backToSourceHref, navigate, t])
+
     const handleTransferExecute = useCallback(
-        (mode: 'copy' | 'move') => {
-            if (!transferSource) return
+        (mode: TransferMode) => {
+            if (transferSources.length === 0) return
 
             transferMutation.mutate(
                 {
-                    source: transferSource,
+                    sources: transferSources,
                     dstFs: currentFs,
                     dstCurrentPath: currentPath,
                     mode,
                 },
                 {
-                    onSuccess: () => {
-                        const source = transferSource
-                        setTransferSource(null)
+                    onSuccess: (results) => {
+                        const started = results
+                            .filter((result) => !result.error)
+                            .map((result) => result.source)
+                        const failed = results.filter((result) => result.error)
+                        // Failed items stay in the list, so they can be tried again.
+                        setTransferSources(failed.map((result) => result.source))
 
-                        const sourceDir = source.path.split('/').slice(0, -1).join('/')
-                        const movedAway = source.fs !== currentFs || sourceDir !== currentPath
-                        const sourceIsLocal = source.fs.startsWith('/')
-                        const sourcePath = sourceIsLocal
-                            ? buildLocalPathHref(source.fs.replace(/\/$/, ''), sourceDir)
-                            : buildRemotePathHref(source.fs.replace(/:$/, ''), sourceDir)
+                        if (started.length > 0) {
+                            toast(
+                                mode === 'copy'
+                                    ? t('remotesDetails.copyStarted')
+                                    : t('remotesDetails.moveStarted'),
+                                {
+                                    position: 'bottom-left',
+                                    action: backToSourceHref
+                                        ? {
+                                              label: t('remotesDetails.backToSource'),
+                                              onClick: () => navigate(backToSourceHref),
+                                          }
+                                        : undefined,
+                                    cancel: {
+                                        label: t('remotesDetails.viewTransfers'),
+                                        onClick: () => navigate('/transfers'),
+                                    },
+                                }
+                            )
+                            queryClient.invalidateQueries({ queryKey: ['jobs'] })
+                        }
 
-                        toast(
-                            mode === 'copy'
-                                ? t('remotesDetails.copyStarted')
-                                : t('remotesDetails.moveStarted'),
-                            {
-                                position: 'bottom-left',
-                                action: movedAway
-                                    ? {
-                                          label: t('remotesDetails.backToSource'),
-                                          onClick: () => navigate(sourcePath),
-                                      }
-                                    : undefined,
-                                cancel: {
-                                    label: t('remotesDetails.viewTransfers'),
-                                    onClick: () => navigate('/transfers'),
-                                },
-                            }
-                        )
-
-                        queryClient.invalidateQueries({ queryKey: ['jobs'] })
-                    },
-                    onError: (error) => {
-                        toast.error(
-                            t('remotesDetails.transferError', {
-                                message:
-                                    error instanceof Error
-                                        ? error.message
-                                        : t('common.unknownError'),
-                            })
-                        )
+                        if (failed.length > 0) {
+                            toast.error(
+                                t('remotesDetails.transferError', {
+                                    message: failed
+                                        .map((result) => `${result.source.name}: ${result.error}`)
+                                        .join(', '),
+                                })
+                            )
+                        }
                     },
                 }
             )
         },
         [
-            transferSource,
+            transferSources,
             currentFs,
             currentPath,
+            backToSourceHref,
             navigate,
             queryClient.invalidateQueries,
             transferMutation.mutate,
             t,
         ]
+    )
+
+    const isTransferring = transferSources.length > 0
+    const transferKeys = useMemo(
+        () => new Set(transferSources.map(getTransferKey)),
+        [transferSources]
     )
 
     const handleUpload = useCallback(() => {
@@ -951,100 +1227,14 @@ export function RemotesDetailsPage() {
                 </nav>
 
                 <div className="border-t p-4">
-                    {transferSource ? (
-                        <Card size="sm" className="gap-0">
-                            <CardHeader className="pb-2">
-                                <div className="flex items-center justify-between gap-2">
-                                    <CardTitle className="text-sm">
-                                        {t('remotesDetails.transfer')}
-                                    </CardTitle>
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        aria-label={t('remotesDetails.cancelTransfer')}
-                                        onClick={() => {
-                                            const source = transferSource
-                                            setTransferSource(null)
-                                            if (source) {
-                                                const sourceDir = source.path
-                                                    .split('/')
-                                                    .slice(0, -1)
-                                                    .join('/')
-                                                if (
-                                                    source.fs !== currentFs ||
-                                                    sourceDir !== currentPath
-                                                ) {
-                                                    const sourceIsLocal = source.fs.startsWith('/')
-                                                    const sourcePath = sourceIsLocal
-                                                        ? buildLocalPathHref(
-                                                              source.fs.replace(/\/$/, ''),
-                                                              sourceDir
-                                                          )
-                                                        : buildRemotePathHref(
-                                                              source.fs.replace(/:$/, ''),
-                                                              sourceDir
-                                                          )
-                                                    toast(t('remotesDetails.transferCancelled'), {
-                                                        position: 'bottom-left',
-                                                        action: {
-                                                            label: t('remotesDetails.backToSource'),
-                                                            onClick: () => navigate(sourcePath),
-                                                        },
-                                                    })
-                                                }
-                                            }
-                                        }}
-                                    >
-                                        <XIcon className="size-3.5" />
-                                    </Button>
-                                </div>
-                            </CardHeader>
-                            <CardContent className="space-y-3">
-                                <div className="flex items-center gap-2 text-xs">
-                                    {transferSource.isDir ? (
-                                        <FolderIcon className="size-3.5 shrink-0 text-indigo-400" />
-                                    ) : (
-                                        <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                                    )}
-                                    <span className="truncate font-medium">
-                                        {transferSource.name}
-                                    </span>
-                                </div>
-                                <p className="text-xs text-muted-foreground">
-                                    {t('remotesDetails.transferFrom', {
-                                        remote: transferSource.fs.replace(/[/:]+$/, ''),
-                                        path:
-                                            transferSource.path.split('/').slice(0, -1).join('/') ||
-                                            '/',
-                                    })}
-                                </p>
-                                <p className="text-xs text-muted-foreground">
-                                    {t('remotesDetails.navigateToDestination')}
-                                </p>
-                                <div className="flex gap-2">
-                                    <Button
-                                        type="button"
-                                        size="xs"
-                                        variant="outline"
-                                        className="flex-1"
-                                        disabled={transferMutation.isPending}
-                                        onClick={() => handleTransferExecute('move')}
-                                    >
-                                        {t('remotesDetails.moveHere')}
-                                    </Button>
-                                    <Button
-                                        type="button"
-                                        size="xs"
-                                        className="flex-1"
-                                        disabled={transferMutation.isPending}
-                                        onClick={() => handleTransferExecute('copy')}
-                                    >
-                                        {t('remotesDetails.copyHere')}
-                                    </Button>
-                                </div>
-                            </CardContent>
-                        </Card>
+                    {isTransferring ? (
+                        <TransferCard
+                            sources={transferSources}
+                            isPending={transferMutation.isPending}
+                            onRemove={handleRemoveFromTransfer}
+                            onCancel={handleTransferCancel}
+                            onExecute={handleTransferExecute}
+                        />
                     ) : (isLocalMode ? !!diskPath : !!remoteName) ? (
                         usageQuery.isPending ? (
                             <Card size="sm">
@@ -1191,7 +1381,7 @@ export function RemotesDetailsPage() {
                                     type="button"
                                     variant="outline"
                                     onClick={handleUpload}
-                                    disabled={uploadMutation.isPending || !!transferSource}
+                                    disabled={uploadMutation.isPending || isTransferring}
                                 >
                                     <UploadIcon />
                                     {uploadMutation.isPending
@@ -1275,16 +1465,28 @@ export function RemotesDetailsPage() {
                                 <Table className="table-fixed">
                                     <TableHeader className="bg-muted/40">
                                         <TableRow className="hover:bg-muted/40">
-                                            <TableHead className="px-2 font-semibold text-muted-foreground uppercase">
-                                                {t('remotesDetails.name')}
-                                            </TableHead>
-                                            <TableHead className="w-24 px-4 font-semibold text-muted-foreground uppercase">
-                                                {t('remotesDetails.size')}
-                                            </TableHead>
-                                            <TableHead className="w-36 px-4 font-semibold text-muted-foreground uppercase">
-                                                {t('remotesDetails.modified')}
-                                            </TableHead>
-                                            <TableHead className="w-36 px-4 text-right font-semibold text-muted-foreground uppercase">
+                                            <SortableTableHead
+                                                column="name"
+                                                label={t('remotesDetails.name')}
+                                                sort={sort}
+                                                onSort={handleSort}
+                                                className="px-2 font-semibold text-muted-foreground uppercase"
+                                            />
+                                            <SortableTableHead
+                                                column="size"
+                                                label={t('remotesDetails.size')}
+                                                sort={sort}
+                                                onSort={handleSort}
+                                                className="w-24 px-4 font-semibold text-muted-foreground uppercase"
+                                            />
+                                            <SortableTableHead
+                                                column="modTime"
+                                                label={t('remotesDetails.modified')}
+                                                sort={sort}
+                                                onSort={handleSort}
+                                                className="w-36 px-4 font-semibold text-muted-foreground uppercase"
+                                            />
+                                            <TableHead className="w-40 px-4 text-right font-semibold text-muted-foreground uppercase">
                                                 {t('common.actions')}
                                             </TableHead>
                                         </TableRow>
@@ -1319,6 +1521,10 @@ export function RemotesDetailsPage() {
                                             filteredItems.map((item, index) => {
                                                 const fileTypeUi = getFileTypeIcon(item.Name)
                                                 const FileTypeIcon = fileTypeUi.icon
+                                                const itemSource = getItemSource(item)
+                                                const isInTransfer = transferKeys.has(
+                                                    getTransferKey(itemSource)
+                                                )
 
                                                 return (
                                                     <TableRow
@@ -1334,6 +1540,9 @@ export function RemotesDetailsPage() {
                                                                 item.IsDir,
                                                                 index,
                                                             ])
+                                                        }
+                                                        data-state={
+                                                            isInTransfer ? 'selected' : undefined
                                                         }
                                                         className="group/row hover:bg-muted/20"
                                                     >
@@ -1380,8 +1589,77 @@ export function RemotesDetailsPage() {
                                                         </TableCell>
 
                                                         <TableCell className="px-4 py-3">
-                                                            <div className="flex justify-end gap-1 opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100">
-                                                                <div className="hidden sm:block">
+                                                            {isTransferring ? (
+                                                                <div className="flex justify-end">
+                                                                    {isInTransfer ? (
+                                                                        <Button
+                                                                            type="button"
+                                                                            variant="outline"
+                                                                            size="xs"
+                                                                            disabled={
+                                                                                transferMutation.isPending
+                                                                            }
+                                                                            onClick={() =>
+                                                                                handleRemoveFromTransfer(
+                                                                                    itemSource
+                                                                                )
+                                                                            }
+                                                                        >
+                                                                            {t(
+                                                                                'remotesDetails.removeFromList'
+                                                                            )}
+                                                                        </Button>
+                                                                    ) : (
+                                                                        <Button
+                                                                            type="button"
+                                                                            variant="outline"
+                                                                            size="xs"
+                                                                            disabled={
+                                                                                transferMutation.isPending
+                                                                            }
+                                                                            onClick={() =>
+                                                                                handleAddToTransfer(
+                                                                                    item
+                                                                                )
+                                                                            }
+                                                                        >
+                                                                            {t(
+                                                                                'remotesDetails.addToList'
+                                                                            )}
+                                                                        </Button>
+                                                                    )}
+                                                                </div>
+                                                            ) : (
+                                                                <div className="flex justify-end gap-1 opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100">
+                                                                    <div className="hidden sm:block">
+                                                                        <Tooltip>
+                                                                            <TooltipTrigger
+                                                                                render={
+                                                                                    <Button
+                                                                                        type="button"
+                                                                                        variant="ghost"
+                                                                                        size="icon-xs"
+                                                                                        aria-label={`Transfer ${item.Name}`}
+                                                                                        disabled={
+                                                                                            isMutating
+                                                                                        }
+                                                                                        onClick={() =>
+                                                                                            handleTransfer(
+                                                                                                item
+                                                                                            )
+                                                                                        }
+                                                                                    >
+                                                                                        <SendIcon className="size-3.5" />
+                                                                                    </Button>
+                                                                                }
+                                                                            />
+                                                                            <TooltipContent>
+                                                                                {t(
+                                                                                    'remotesDetails.transfer'
+                                                                                )}
+                                                                            </TooltipContent>
+                                                                        </Tooltip>
+                                                                    </div>
                                                                     <Tooltip>
                                                                         <TooltipTrigger
                                                                             render={
@@ -1389,112 +1667,84 @@ export function RemotesDetailsPage() {
                                                                                     type="button"
                                                                                     variant="ghost"
                                                                                     size="icon-xs"
-                                                                                    aria-label={`Transfer ${item.Name}`}
+                                                                                    aria-label={`Download ${item.Name}`}
                                                                                     disabled={
                                                                                         isMutating
                                                                                     }
                                                                                     onClick={() =>
-                                                                                        handleTransfer(
+                                                                                        handleDownload(
                                                                                             item
                                                                                         )
                                                                                     }
                                                                                 >
-                                                                                    <SendIcon className="size-3.5" />
+                                                                                    <DownloadIcon className="size-3.5" />
+                                                                                </Button>
+                                                                            }
+                                                                        />
+                                                                        <TooltipContent>
+                                                                            {item.IsDir
+                                                                                ? t(
+                                                                                      'remotesDetails.downloadZip'
+                                                                                  )
+                                                                                : t(
+                                                                                      'remotesDetails.download'
+                                                                                  )}
+                                                                        </TooltipContent>
+                                                                    </Tooltip>
+                                                                    <Tooltip>
+                                                                        <TooltipTrigger
+                                                                            render={
+                                                                                <Button
+                                                                                    type="button"
+                                                                                    variant="ghost"
+                                                                                    size="icon-xs"
+                                                                                    aria-label={`Rename ${item.Name}`}
+                                                                                    disabled={
+                                                                                        isMutating
+                                                                                    }
+                                                                                    onClick={() =>
+                                                                                        handleRename(
+                                                                                            item
+                                                                                        )
+                                                                                    }
+                                                                                >
+                                                                                    <PencilIcon className="size-3.5" />
                                                                                 </Button>
                                                                             }
                                                                         />
                                                                         <TooltipContent>
                                                                             {t(
-                                                                                'remotesDetails.transfer'
+                                                                                'remotesDetails.rename'
                                                                             )}
                                                                         </TooltipContent>
                                                                     </Tooltip>
+                                                                    <Tooltip>
+                                                                        <TooltipTrigger
+                                                                            render={
+                                                                                <Button
+                                                                                    type="button"
+                                                                                    variant="ghost"
+                                                                                    size="icon-xs"
+                                                                                    aria-label={`Delete ${item.Name}`}
+                                                                                    disabled={
+                                                                                        isMutating
+                                                                                    }
+                                                                                    onClick={() =>
+                                                                                        handleDelete(
+                                                                                            item
+                                                                                        )
+                                                                                    }
+                                                                                >
+                                                                                    <TrashIcon className="size-3.5" />
+                                                                                </Button>
+                                                                            }
+                                                                        />
+                                                                        <TooltipContent>
+                                                                            {t('common.delete')}
+                                                                        </TooltipContent>
+                                                                    </Tooltip>
                                                                 </div>
-                                                                <Tooltip>
-                                                                    <TooltipTrigger
-                                                                        render={
-                                                                            <Button
-                                                                                type="button"
-                                                                                variant="ghost"
-                                                                                size="icon-xs"
-                                                                                aria-label={`Download ${item.Name}`}
-                                                                                disabled={
-                                                                                    isMutating ||
-                                                                                    !!transferSource
-                                                                                }
-                                                                                onClick={() =>
-                                                                                    handleDownload(
-                                                                                        item
-                                                                                    )
-                                                                                }
-                                                                            >
-                                                                                <DownloadIcon className="size-3.5" />
-                                                                            </Button>
-                                                                        }
-                                                                    />
-                                                                    <TooltipContent>
-                                                                        {item.IsDir
-                                                                            ? t(
-                                                                                  'remotesDetails.downloadZip'
-                                                                              )
-                                                                            : t(
-                                                                                  'remotesDetails.download'
-                                                                              )}
-                                                                    </TooltipContent>
-                                                                </Tooltip>
-                                                                <Tooltip>
-                                                                    <TooltipTrigger
-                                                                        render={
-                                                                            <Button
-                                                                                type="button"
-                                                                                variant="ghost"
-                                                                                size="icon-xs"
-                                                                                aria-label={`Rename ${item.Name}`}
-                                                                                disabled={
-                                                                                    isMutating ||
-                                                                                    !!transferSource
-                                                                                }
-                                                                                onClick={() =>
-                                                                                    handleRename(
-                                                                                        item
-                                                                                    )
-                                                                                }
-                                                                            >
-                                                                                <PencilIcon className="size-3.5" />
-                                                                            </Button>
-                                                                        }
-                                                                    />
-                                                                    <TooltipContent>
-                                                                        {t('remotesDetails.rename')}
-                                                                    </TooltipContent>
-                                                                </Tooltip>
-                                                                <Tooltip>
-                                                                    <TooltipTrigger
-                                                                        render={
-                                                                            <Button
-                                                                                type="button"
-                                                                                variant="ghost"
-                                                                                size="icon-xs"
-                                                                                aria-label={`Delete ${item.Name}`}
-                                                                                disabled={
-                                                                                    isMutating ||
-                                                                                    !!transferSource
-                                                                                }
-                                                                                onClick={() =>
-                                                                                    handleDelete(
-                                                                                        item
-                                                                                    )
-                                                                                }
-                                                                            >
-                                                                                <TrashIcon className="size-3.5" />
-                                                                            </Button>
-                                                                        }
-                                                                    />
-                                                                    <TooltipContent>
-                                                                        {t('common.delete')}
-                                                                    </TooltipContent>
-                                                                </Tooltip>
-                                                            </div>
+                                                            )}
                                                         </TableCell>
                                                     </TableRow>
                                                 )
