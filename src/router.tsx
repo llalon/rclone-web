@@ -2,6 +2,7 @@ import { createBrowserRouter, Navigate, Outlet } from 'react-router-dom'
 import { Spinner } from '@/components/ui/spinner'
 import { useStore } from '@/lib/store'
 import { DashboardPage } from '@/pages/Dashboard'
+import { JobsPage } from '@/pages/Jobs'
 import { LoginPage } from '@/pages/Login'
 import { MountsPage } from '@/pages/Mounts'
 import { MountsNewPage } from '@/pages/MountsNew'
@@ -37,6 +38,10 @@ function AuthGate() {
 function LoginGate() {
     const hasHydrated = useStore((state) => state.hasHydrated)
 
+    if (window.__RCLONE_INGRESS_URL__) {
+        return <Navigate replace={true} to="/" />
+    }
+
     if (!hasHydrated) {
         return (
             <div className="flex min-h-dvh items-center justify-center bg-background">
@@ -48,32 +53,36 @@ function LoginGate() {
     return <LoginPage />
 }
 
-export const router = createBrowserRouter([
-    {
-        path: '/login',
-        element: <LoginGate />,
-    },
-    {
-        element: <AuthGate />,
-        children: [
-            {
-                path: '/',
-                element: <App />,
-                children: [
-                    { index: true, element: <DashboardPage /> },
-                    { path: 'remotes', element: <RemotesPage /> },
-                    { path: 'remotes/new', element: <RemotesNewPage /> },
-                    { path: 'remotes/:remoteName', element: <RemotesDetailsPage /> },
-                    { path: 'local', element: <RemotesDetailsPage /> },
-                    { path: 'remotes/:remoteName/edit', element: <RemotesEditPage /> },
-                    { path: 'mounts', element: <MountsPage /> },
-                    { path: 'mounts/new', element: <MountsNewPage /> },
-                    { path: 'serves', element: <ServesPage /> },
-                    { path: 'serves/new', element: <ServesNewPage /> },
-                    { path: 'transfers', element: <TransfersPage /> },
-                    { path: 'settings', element: <SettingsPage /> },
-                ],
-            },
-        ],
-    },
-])
+export const router = createBrowserRouter(
+    [
+        {
+            path: '/login',
+            element: <LoginGate />,
+        },
+        {
+            element: <AuthGate />,
+            children: [
+                {
+                    path: '/',
+                    element: <App />,
+                    children: [
+                        { index: true, element: <DashboardPage /> },
+                        { path: 'remotes', element: <RemotesPage /> },
+                        { path: 'remotes/new', element: <RemotesNewPage /> },
+                        { path: 'remotes/:remoteName', element: <RemotesDetailsPage /> },
+                        { path: 'local', element: <RemotesDetailsPage /> },
+                        { path: 'remotes/:remoteName/edit', element: <RemotesEditPage /> },
+                        { path: 'mounts', element: <MountsPage /> },
+                        { path: 'mounts/new', element: <MountsNewPage /> },
+                        { path: 'serves', element: <ServesPage /> },
+                        { path: 'serves/new', element: <ServesNewPage /> },
+                        { path: 'transfers', element: <TransfersPage /> },
+                        { path: 'jobs', element: <JobsPage /> },
+                        { path: 'settings', element: <SettingsPage /> },
+                    ],
+                },
+            ],
+        },
+    ],
+    { basename: window.__RCLONE_INGRESS_BASE__ ?? '/' }
+)

@@ -16,7 +16,7 @@ test('explorer opens nothing until a disk is chosen', async ({ page }) => {
     const { appUrl } = getTestEnv()
     await page.goto(loginUrl())
     await page.waitForURL(appUrl + '/')
-    await page.goto(appUrl + '/local')
+    await page.getByRole('link', { name: 'Explorer', exact: true }).click()
 
     await expect(page.getByText('Choose a disk or remote')).toBeVisible()
     const firstDisk = page.locator('a[href^="/local?disk="]').first()
@@ -63,7 +63,8 @@ test.describe('sorting the file list', () => {
         const { appUrl } = getTestEnv()
         await page.goto(loginUrl())
         await page.waitForURL(appUrl + '/')
-        await page.goto(appUrl + '/remotes/test-sort')
+        await page.getByRole('link', { name: 'Remotes', exact: true }).click()
+        await page.getByRole('link', { name: 'test-sort', exact: true }).click()
 
         const names = page.locator('tbody tr td:first-child')
         const header = (name: string) =>

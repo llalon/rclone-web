@@ -7,6 +7,7 @@ import createRCDClient, {
     type RCDPath,
 } from 'rclone-sdk'
 import { clearAuthSession, useStore } from '@/lib/store'
+import { resolveUrlWithIngress } from '@/lib/url'
 
 const TRANSLATABLE_PATHS = new Set(['/config/providers', '/options/info'])
 
@@ -34,14 +35,15 @@ function throwRcloneError(message: string, status?: number, redirectOnAuthFailur
 }
 
 function redirectToLogin() {
-    if (isRedirectingToLogin) {
+    if (window.__RCLONE_INGRESS_URL__ || isRedirectingToLogin) {
         return
     }
 
     isRedirectingToLogin = true
     clearAuthSession()
 
-    if (window.location.pathname === '/login') {
+    const loginUrl = resolveUrlWithIngress('/login')
+    if (window.location.pathname === loginUrl) {
         const searchParams = new URLSearchParams(window.location.search)
         searchParams.set('reason', 'auth')
         const search = searchParams.toString()
@@ -53,10 +55,16 @@ function redirectToLogin() {
         return
     }
 
-    window.location.replace('/login?reason=auth')
+    window.location.replace(`${loginUrl}?reason=auth`)
 }
 
 function resolveAuth({ url, user, pass }: { url: string; user: string; pass: string }) {
+    // Under Home Assistant Ingress all RC endpoints are called below
+    // "<ingress path>/rc/", which nginx proxies to the daemon.
+    if (window.__RCLONE_INGRESS_URL__) {
+        return { url: resolveUrlWithIngress('/rc'), user: '', pass: '' }
+    }
+
     const normalizedUrl = url.trim().replace(/\/+$/, '')
     const normalizedUser = user.trim()
 
@@ -159,7 +167,7 @@ export async function rcloneUploadFile({
         throwRcloneError('No rclone RC connection configured.')
     }
 
-    const url = new URL(auth.url.replace(/^\//, ''), '/operations/uploadfile')
+    const url = new URL(`${auth.url}/operations/uploadfile`, window.location.origin)
     url.searchParams.set('fs', fs)
     url.searchParams.set('remote', remote)
 

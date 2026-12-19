@@ -77,6 +77,7 @@ import { formatBytes } from '@/lib/format'
 import { useT } from '@/lib/i18n'
 import { useStore } from '@/lib/store'
 import { cn } from '@/lib/ui'
+import { resolveUrlWithIngress } from '@/lib/url'
 import rclone, { rcloneAsync } from '@/rclone/client'
 import { fetchLocalUsage, fetchRemotesList, fetchRemoteUsage } from '@/rclone/usage'
 
@@ -196,9 +197,16 @@ function formatModTime(modTime: string | undefined): string {
 }
 
 function buildServeUrl(rcUrl: string, serveAddr: string): string {
-    const parsed = new URL(rcUrl.trim().replace(/\/+$/, ''))
     const portMatch = serveAddr.match(/:(\d+)$/)
     if (!portMatch) throw new Error('Could not parse serve address')
+
+    // Under Home Assistant Ingress the serve port only listens inside the
+    // add-on container, so downloads go through the nginx /serve/ proxy.
+    if (window.__RCLONE_INGRESS_URL__) {
+        return resolveUrlWithIngress(`/serve/${portMatch[1]}`)
+    }
+
+    const parsed = new URL(rcUrl.trim().replace(/\/+$/, ''))
     return `${parsed.protocol}//${parsed.hostname}:${portMatch[1]}`
 }
 
@@ -682,7 +690,8 @@ export function RemotesDetailsPage() {
             files: File[]
         }) => {
             const { url, user, pass } = useStore.getState()
-            const baseUrl = url.trim().replace(/\/+$/, '')
+            const ingress = Boolean(window.__RCLONE_INGRESS_URL__)
+            const baseUrl = ingress ? resolveUrlWithIngress('/rc') : url.trim().replace(/\/+$/, '')
             const params = new URLSearchParams({
                 fs,
                 remote: currentPath,
@@ -695,7 +704,7 @@ export function RemotesDetailsPage() {
                 const response = await fetch(`${baseUrl}/operations/uploadfile?${params}`, {
                     method: 'POST',
                     headers:
-                        user && pass
+                        !ingress && user && pass
                             ? { Authorization: `Basic ${btoa(`${user}:${pass}`)}` }
                             : undefined,
                     body: formData,

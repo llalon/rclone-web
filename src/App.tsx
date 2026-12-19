@@ -17,6 +17,7 @@ const navItems: { key: TranslationKey; to: string; end?: boolean }[] = [
     { key: 'nav.mounts', to: '/mounts' },
     { key: 'nav.serves', to: '/serves' },
     { key: 'nav.transfers', to: '/transfers' },
+    { key: 'nav.jobs', to: '/jobs' },
     { key: 'nav.settings', to: '/settings' },
 ]
 
@@ -93,7 +94,7 @@ export function App() {
         longPressFiredRef.current = false
         longPressTimerRef.current = window.setTimeout(() => {
             longPressFiredRef.current = true
-            const el = document.querySelector<HTMLImageElement>('header img[src="/icon.svg"]')
+            const el = document.querySelector<HTMLImageElement>('header img[src="icon.svg"]')
             if (el) {
                 el.style.transition = 'transform 0.5s cubic-bezier(0.22, 1, 0.36, 1)'
                 el.style.transform = 'rotate(360deg)'
@@ -134,7 +135,7 @@ export function App() {
                     <img
                         alt=""
                         className="size-6 select-none"
-                        src="/icon.svg"
+                        src="icon.svg"
                         draggable={false}
                         onPointerDown={startLongPress}
                         onPointerUp={cancelLongPress}
